@@ -32,7 +32,7 @@ O **BioPose** resolve esses três gargalos integrando visão computacional priva
      - **Versão Professor (Alerta Técnico):** Diagnóstico objetivo enviado ao painel do professor daquele horário para intervenção presencial.
 3. **Modelo 2 — Prescrição de Treino (Deep Learning + Agente Personal Trainer + Aprovação do Professor):**
    - Analisa o treino atual/histórico biomecânico + **IMC obrigatório** do aluno para gerar o próximo treino/divisão semanal;
-   - **Trava de Aprovação Humana:** O treino gerado vai primeiro para a **Área do Professor** (`pending_approval`). Somente após o professor aprovar (`approved`), a ficha é liberada para o aluno e sincronizada com **Google Calendar** e **Google Tasks**;
+   - **Trava de Aprovação Humana:** O treino gerado vai primeiro para a **Área do Professor** (`pending_approval`). Somente após o professor aprovar (`approved`), a ficha é liberada na **Área do Aluno** *(e, se sobrar tempo no cronograma, sincronizada automaticamente com **Google Calendar** e **Google Tasks**)*;
    - **Agente Personal Trainer (RAG):** Tira dúvidas do aluno em linguagem natural (texto/áudio), explicando **por que seguir aquela sequência**, **qual o objetivo de cada exercício**, **o que ele vai ganhar/focar** e **quais músculos são recrutados**.
 4. **Bancos de Dados (Relacional + RAG):**
    - **Relacional (PostgreSQL / SQLite):** Séries anonimizadas, matrizes numéricas de erro, alertas ao professor, histórico de IMC e fila de aprovação de treinos.
@@ -61,8 +61,8 @@ flowchart TB
     subgraph Ray["Cluster Ray Serve (Docker na Azure for Students)"]
         M1["Modelo 1: YOLO-pose + Rede DL Multi-Head (ONNX)<br/>Squat Head + Curl Head + Press Head -> Matriz Numérica"]
         AG_RT["Agente Coach Tempo Real (LLM + TTS)<br/>Traduz Matriz -> Áudio Aluno & Técnico Professor"]
-        M2["Modelo 2: DL de Progressão & Volume (ONNX)<br/>Histórico Biomecânico + Regras de IMC"]
-        AG_PT["Agente Personal Trainer (RAG + Tools)<br/>Explicação Muscular + Google Calendar & Google Tasks"]
+        M2["Modelo 2: DL Modular de Treino (ONNX)<br/>Divisão Semanal + Progressão/Volume + Regras de IMC"]
+        AG_PT["Agente Personal Trainer (RAG + Tools)<br/>Explicação Muscular (+ Calendar & Tasks opcional)"]
     end
 
     subgraph DBs["Camada de Dados"]
@@ -82,7 +82,7 @@ flowchart TB
     REL -->|Fila de Revisão| FP
     FP -->|Professor Aprova| REL
     REL -->|Libera Ficha + Dispara Sync| AG_PT
-    AG_PT -->|Sync Horários & Subtasks| EXT["Google Calendar & Google Tasks"]
+    AG_PT -.->|Sync Opcional (se sobrar tempo)| EXT["Google Calendar & Google Tasks"]
     AG_PT -->|Ficha Aprovada| FA
     FA <-->|Tira Dúvidas (Sequência, Foco, Músculos)| AG_PT
     AG_PT <--> RAG
@@ -99,8 +99,8 @@ Para permitir treinamento paralelo entre os 3 integrantes e **fusão direta dos 
 - **Saída do Modelo 1 (Matriz Numérica de Acurácia/Erro):**
   - `accuracy_score` ($0.0$ a $1.0$), `cheat_probability` (probabilidade de roubo/impulso), vetor de erro por articulação (`knee`, `hip`, `trunk`, `elbow`, `shoulder`) e fase crítica (`eccentric` vs. `concentric`).
 
-### 4.2. Protocolo do Agente Personal Trainer (Modelo 2 + Calendar + Tasks)
-O Modelo 2 sugere a carga/volume ideal via Deep Learning e opera junto ao **Agente Personal Trainer** seguindo estritamente este fluxo:
+### 4.2. Protocolo do Agente Personal Trainer (Modelo 2 + Tira-Dúvidas RAG + Calendar/Tasks Opcional)
+O Modelo 2 combina dois submódulos de Deep Learning desenvolvidos em paralelo (**Divisão Muscular Semanal** + **Progressão de Carga/Volume**) com as regras de **IMC** e opera junto ao **Agente Personal Trainer** seguindo este fluxo:
 
 1. **Verificação Obrigatória do IMC (Pré-condição):**
    - Nunca gera um novo set sem o **IMC atual** (ou peso e altura para cálculo) e o foco do aluno (hipertrofia, definição, resistência ou manutenção).
@@ -109,19 +109,18 @@ O Modelo 2 sugere a carga/volume ideal via Deep Learning e opera junto ao **Agen
      - **Peso normal ($\text{IMC } 18{,}5\text{ a }24{,}9$):** Equilíbrio entre hipertrofia e força, volume moderado a alto, descansos de `60–90s` e cardio leve opcional.
      - **Sobrepeso ($\text{IMC } 25{,}0\text{ a }29{,}9$):** Treino metabólico e hipertrofia com maior densidade (descansos de `45–60s`), multiarticulares e cardio moderado pós-treino.
      - **Obesidade ($\text{IMC} \ge 30{,}0$):** Foco em segurança articular, exercícios guiados e multiarticulares de baixo impacto, volume controlado, descansos de `60–90s` e cardio de baixo impacto.
-2. **Consulta ao Google Calendar (`calendar:list_events`):**
-   - Identifica blocos já reservados na semana ("Gym", "Academia", "Treino"), respeitando dias e horários existentes sem duplicar eventos (perguntando antes se faltar algum dia).
-3. **Montagem da Divisão Semanal e Aprovação do Professor:**
-   - Gera divisão compatível com os dias disponíveis (ABC, ABCD, ABCDE ou Upper/Lower), com **4 a 7 exercícios por dia** (nome, séries, repetições, descanso e justificativa pelo IMC + histórico biomecânico).
-   - Envia para a **Área do Professor** (`pending_approval`).
-4. **Sincronização Pós-Aprovação (Google Calendar & Google Tasks):**
-   - **Somente após aprovação do professor**, atualiza/cria os eventos no **Google Calendar** (`calendar:update_event` / `calendar:create_event` com título `Treino A - Grupo Muscular` e descrição completa + IMC de referência).
-   - Cria a estrutura no **Google Tasks** (`tasks_tool_agent:create_task` — **nunca no Google Keep**):
+2. **Montagem da Divisão Semanal e Aprovação Obrigatória do Professor:**
+   - Gera divisão compatível com a rotina semanal do aluno (ABC, ABCD, ABCDE ou Upper/Lower), com **4 a 7 exercícios por dia** (nome, séries, repetições, descanso e justificativa pelo IMC + histórico biomecânico).
+   - Envia para a **Área do Professor** (`pending_approval`). Somente após o professor aprovar (`approved`), a ficha fica visível e liberada na **Área do Aluno**.
+3. **Tutoria e Tira-Dúvidas (RAG — Obrigatório):**
+   - Explica ao aluno o motivo da ordem dos exercícios, o objetivo biomecânico, os ganhos esperados e quais músculos principais e sinergistas são ativados.
+4. **Extensão de Sincronização Externa — Google Calendar & Google Tasks *(Se Sobrar Tempo)*:**
+   - **Consulta ao Google Calendar (`calendar:list_events`):** Identifica blocos já reservados na semana ("Gym", "Academia", "Treino"), respeitando dias e horários existentes sem duplicar eventos (perguntando antes se faltar algum dia).
+   - **Atualização Pós-Aprovação no Calendar:** Atualiza/cria os eventos (`calendar:update_event` / `calendar:create_event` com título `Treino A - Grupo Muscular` e descrição completa + IMC de referência).
+   - **Criação no Google Tasks (`tasks_tool_agent:create_task` — nunca no Google Keep):**
      - **Tarefa-mãe do dia:** `Treino A - Peito e Triceps` com checklist na descrição;
      - **Subtarefas dos exercícios (mesma data):** prefixo hierárquico `  - [Treino A] Supino Reto com Barra - 4x8-10 (90s)` (orientando o usuário caso queira recuar visualmente no app).
    - **Trava de Segurança para Exclusão:** Caso o usuário peça para apagar treinos/tarefas antigas, exige confirmação explícita com a palavra-chave `concordo` ou `gengar`.
-5. **Tutoria e Tira-Dúvidas (RAG):**
-   - Explica ao aluno o motivo da ordem dos exercícios, o objetivo biomecânico, os ganhos esperados e quais músculos principais e sinergistas são ativados.
 
 ---
 
