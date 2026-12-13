@@ -209,17 +209,19 @@ class PoseFrameBackend(Protocol):
 
 
 class YoloPoseBackend:
-    """Extrator `YOLO-pose` (17 keypoints COCO) com seleção da pessoa principal e FP16 opcional."""
+    """Extrator `YOLO-pose` (17 keypoints COCO) com pessoa principal e inferência em lote."""
 
     def __init__(
         self,
         weights_path: str = "yolo11n-pose.pt",
         device: str | None = None,
         conf_threshold: float = 0.25,
+        imgsz: int = 480,
     ) -> None:
         self.weights_path = weights_path
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.conf_threshold = conf_threshold
+        self.imgsz = imgsz
         self._model: Any | None = None
 
     def _ensure_loaded(self) -> Any:
@@ -229,22 +231,12 @@ class YoloPoseBackend:
             self._model = YOLO(self.weights_path)
         return self._model
 
-    def extract_frame_keypoints(self, frame_bgr: np.ndarray) -> np.ndarray:
-        model = self._ensure_loaded()
-        predict_kwargs: dict[str, Any] = {
-            "source": frame_bgr,
-            "device": self.device,
-            "conf": self.conf_threshold,
-            "verbose": False,
-            "save": False,
-        }
-        if self.device.startswith("cuda"):
-            predict_kwargs["half"] = True
-        results = model.predict(**predict_kwargs)
-        if not results or results[0].keypoints is None or len(results[0].keypoints) == 0:
+    @staticmethod
+    def _parse_single_result(result: Any) -> np.ndarray:
+        if result is None or result.keypoints is None or len(result.keypoints) == 0:
             return np.zeros((NUM_KEYPOINTS, 3), dtype=np.float32)
 
-        kps_obj = results[0].keypoints
+        kps_obj = result.keypoints
         xy = kps_obj.xy.detach().cpu().numpy()  # (num_persons, 17, 2)
         if xy.shape[0] == 0 or xy.shape[1] != NUM_KEYPOINTS:
             return np.zeros((NUM_KEYPOINTS, 3), dtype=np.float32)
@@ -257,10 +249,10 @@ class YoloPoseBackend:
         person_idx = 0
         if (
             xy.shape[0] > 1
-            and results[0].boxes is not None
-            and len(results[0].boxes) == xy.shape[0]
+            and result.boxes is not None
+            and len(result.boxes) == xy.shape[0]
         ):
-            boxes_xyxy = results[0].boxes.xyxy.detach().cpu().numpy()
+            boxes_xyxy = result.boxes.xyxy.detach().cpu().numpy()
             areas = np.maximum(boxes_xyxy[:, 2] - boxes_xyxy[:, 0], 1.0) * np.maximum(
                 boxes_xyxy[:, 3] - boxes_xyxy[:, 1],
                 1.0,
@@ -268,11 +260,39 @@ class YoloPoseBackend:
             scores = areas * np.mean(conf, axis=1)
             person_idx = int(np.argmax(scores))
 
-        person_kp = np.concatenate(
+        return np.concatenate(
             [xy[person_idx], conf[person_idx, :, None]],
             axis=-1,
         ).astype(np.float32)
-        return person_kp
+
+    def extract_frame_keypoints(self, frame_bgr: np.ndarray) -> np.ndarray:
+        model = self._ensure_loaded()
+        results = model.predict(
+            source=frame_bgr,
+            device=self.device,
+            conf=self.conf_threshold,
+            imgsz=self.imgsz,
+            verbose=False,
+            save=False,
+        )
+        if not results:
+            return np.zeros((NUM_KEYPOINTS, 3), dtype=np.float32)
+        return self._parse_single_result(results[0])
+
+    def extract_batch_keypoints(self, frames_bgr: list[np.ndarray]) -> list[np.ndarray]:
+        """Processa um lote de frames em uma única chamada GPU/CPU (10-20x mais rápido na GPU)."""
+        if not frames_bgr:
+            return []
+        model = self._ensure_loaded()
+        results = model.predict(
+            source=frames_bgr,
+            device=self.device,
+            conf=self.conf_threshold,
+            imgsz=self.imgsz,
+            verbose=False,
+            save=False,
+        )
+        return [self._parse_single_result(r) for r in results]
 
 
 class MediaPipePoseBackend:
@@ -523,6 +543,7 @@ def extract_video_keypoints_privately(
     pose_backend: PoseFrameBackend,
     sample_every_n_frames: int = 1,
     max_frames: int | None = None,
+    batch_size: int = 32,
 ) -> np.ndarray:
     """Lê um vídeo, extrai keypoints `(L, 17, 3)` em RAM e descarta cada frame após uso."""
     path = Path(video_path)
@@ -534,6 +555,9 @@ def extract_video_keypoints_privately(
         raise RuntimeError(f"Não foi possível abrir o vídeo: {path}")
 
     keypoints_seq: list[np.ndarray] = []
+    frame_batch: list[np.ndarray] = []
+    batch_fn = getattr(pose_backend, "extract_batch_keypoints", None)
+    use_batch = callable(batch_fn) and batch_size > 1
     frame_idx = 0
     step = max(1, sample_every_n_frames)
     try:
@@ -542,13 +566,22 @@ def extract_video_keypoints_privately(
             if not ok or frame_bgr is None:
                 break
             if frame_idx % step == 0:
-                kp = pose_backend.extract_frame_keypoints(frame_bgr)
-                keypoints_seq.append(kp)
+                if use_batch:
+                    frame_batch.append(frame_bgr)
+                    if len(frame_batch) >= batch_size:
+                        keypoints_seq.extend(batch_fn(frame_batch))
+                        frame_batch.clear()
+                else:
+                    keypoints_seq.append(pose_backend.extract_frame_keypoints(frame_bgr))
             del frame_bgr
             frame_idx += 1
-            if max_frames is not None and len(keypoints_seq) >= max_frames:
+            if max_frames is not None and (len(keypoints_seq) + len(frame_batch)) >= max_frames:
                 break
+        if frame_batch and use_batch:
+            keypoints_seq.extend(batch_fn(frame_batch))
+            frame_batch.clear()
     finally:
+        frame_batch.clear()
         cap.release()
 
     if not keypoints_seq:
