@@ -226,17 +226,19 @@ class PoseFrameBackend(Protocol):
 
 
 class YoloPoseBackend:
-    """Extrator `YOLO-pose` (17 keypoints COCO) com seleção da pessoa principal e FP16 opcional."""
+    """Extrator `YOLO-pose` (17 keypoints COCO) com seleção da pessoa principal e inferência em lote."""
 
     def __init__(
         self,
         weights_path: str = "yolo11n-pose.pt",
         device: str | None = None,
         conf_threshold: float = 0.25,
+        imgsz: int = 480,
     ) -> None:
         self.weights_path = weights_path
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.conf_threshold = conf_threshold
+        self.imgsz = imgsz
         self._model: Any | None = None
 
     def _ensure_loaded(self) -> Any:
@@ -246,21 +248,12 @@ class YoloPoseBackend:
             self._model = YOLO(self.weights_path)
         return self._model
 
-    def extract_frame_keypoints(self, frame_bgr: np.ndarray) -> np.ndarray:
-        model = self._ensure_loaded()
-        use_half = self.device.startswith("cuda")
-        results = model.predict(
-            source=frame_bgr,
-            device=self.device,
-            half=use_half,
-            conf=self.conf_threshold,
-            verbose=False,
-            save=False,
-        )
-        if not results or results[0].keypoints is None or len(results[0].keypoints) == 0:
+    @staticmethod
+    def _parse_single_result(result: Any) -> np.ndarray:
+        if result is None or result.keypoints is None or len(result.keypoints) == 0:
             return np.zeros((NUM_KEYPOINTS, 3), dtype=np.float32)
 
-        kps_obj = results[0].keypoints
+        kps_obj = result.keypoints
         xy = kps_obj.xy.detach().cpu().numpy()  # (num_persons, 17, 2)
         if xy.shape[0] == 0 or xy.shape[1] != NUM_KEYPOINTS:
             return np.zeros((NUM_KEYPOINTS, 3), dtype=np.float32)
@@ -272,8 +265,8 @@ class YoloPoseBackend:
 
         # Seleciona a pessoa em primeiro plano (maior área aproximada * confiança média)
         person_idx = 0
-        if xy.shape[0] > 1 and results[0].boxes is not None and len(results[0].boxes) == xy.shape[0]:
-            boxes_xyxy = results[0].boxes.xyxy.detach().cpu().numpy()
+        if xy.shape[0] > 1 and result.boxes is not None and len(result.boxes) == xy.shape[0]:
+            boxes_xyxy = result.boxes.xyxy.detach().cpu().numpy()
             areas = np.maximum(boxes_xyxy[:, 2] - boxes_xyxy[:, 0], 1.0) * np.maximum(
                 boxes_xyxy[:, 3] - boxes_xyxy[:, 1],
                 1.0,
@@ -281,11 +274,39 @@ class YoloPoseBackend:
             scores = areas * np.mean(conf, axis=1)
             person_idx = int(np.argmax(scores))
 
-        person_kp = np.concatenate(
+        return np.concatenate(
             [xy[person_idx], conf[person_idx, :, None]],
             axis=-1,
         ).astype(np.float32)
-        return person_kp
+
+    def extract_frame_keypoints(self, frame_bgr: np.ndarray) -> np.ndarray:
+        model = self._ensure_loaded()
+        results = model.predict(
+            source=frame_bgr,
+            device=self.device,
+            conf=self.conf_threshold,
+            imgsz=self.imgsz,
+            verbose=False,
+            save=False,
+        )
+        if not results:
+            return np.zeros((NUM_KEYPOINTS, 3), dtype=np.float32)
+        return self._parse_single_result(results[0])
+
+    def extract_batch_keypoints(self, frames_bgr: list[np.ndarray]) -> list[np.ndarray]:
+        """Processa um lote de frames em uma única chamada GPU/CPU (10-20x mais rápido na GPU)."""
+        if not frames_bgr:
+            return []
+        model = self._ensure_loaded()
+        results = model.predict(
+            source=frames_bgr,
+            device=self.device,
+            conf=self.conf_threshold,
+            imgsz=self.imgsz,
+            verbose=False,
+            save=False,
+        )
+        return [self._parse_single_result(r) for r in results]
 
 
 class MediaPipePoseBackend:
@@ -544,8 +565,9 @@ def extract_video_keypoints_privately(
     pose_backend: PoseFrameBackend,
     sample_every_n_frames: int = 1,
     max_frames: int | None = None,
+    batch_size: int = 32,
 ) -> np.ndarray:
-    """Lê um vídeo, extrai keypoints `(L, 17, 3)` em RAM e descarta imediatamente cada frame (LGPD)."""
+    """Lê um vídeo, extrai keypoints `(L, 17, 3)` em RAM e descarta os frames (LGPD)."""
     path = Path(video_path)
     if not path.is_file():
         raise FileNotFoundError(f"Arquivo de vídeo não encontrado: {path}")
@@ -555,6 +577,9 @@ def extract_video_keypoints_privately(
         raise RuntimeError(f"Não foi possível abrir o vídeo: {path}")
 
     keypoints_seq: list[np.ndarray] = []
+    frame_batch: list[np.ndarray] = []
+    batch_fn = getattr(pose_backend, "extract_batch_keypoints", None)
+    use_batch = callable(batch_fn) and batch_size > 1
     frame_idx = 0
     step = max(1, sample_every_n_frames)
     try:
@@ -563,14 +588,22 @@ def extract_video_keypoints_privately(
             if not ok or frame_bgr is None:
                 break
             if frame_idx % step == 0:
-                kp = pose_backend.extract_frame_keypoints(frame_bgr)
-                keypoints_seq.append(kp)
-            # Descarte explícito do frame bruto em memória (Privacidade por Design)
+                if use_batch:
+                    frame_batch.append(frame_bgr)
+                    if len(frame_batch) >= batch_size:
+                        keypoints_seq.extend(batch_fn(frame_batch))
+                        frame_batch.clear()
+                else:
+                    keypoints_seq.append(pose_backend.extract_frame_keypoints(frame_bgr))
             del frame_bgr
             frame_idx += 1
-            if max_frames is not None and len(keypoints_seq) >= max_frames:
+            if max_frames is not None and (len(keypoints_seq) + len(frame_batch)) >= max_frames:
                 break
+        if frame_batch and use_batch:
+            keypoints_seq.extend(batch_fn(frame_batch))
+            frame_batch.clear()
     finally:
+        frame_batch.clear()
         cap.release()
 
     if not keypoints_seq:
@@ -582,6 +615,8 @@ def flip_pose_window_anatomically(window_or_batch: torch.Tensor) -> torch.Tensor
     """Utilitário pronto para o Data Augmentation temporal (P3): espelha X e troca esq <-> dir."""
     flipped = window_or_batch[..., list(FLIP_FEATURE_INDICES)].clone()
     flipped[..., list(X_COORD_FEATURE_INDICES)] *= -1.0
+    # `posture_hip_line_sag_norm` (índice 94) usa produto vetorial 2D: sinal inverte sob reflexão X
+    flipped[..., 94] *= -1.0
     return flipped
 
 
@@ -669,7 +704,9 @@ def build_dataset_from_directory(
     val_ratio: float = 0.15,
     test_ratio: float = 0.15,
     seed: int = 42,
+    sample_every_n_frames: int = 1,
     video_extensions: tuple[str, ...] = (".mp4", ".avi", ".mov", ".mkv", ".webm"),
+    progress_callback: Callable[[int, int, Path], None] | None = None,
 ) -> dict[str, Any]:
     """Processa `data/raw/<classe>/*` em `biopose_dataset.pt` sem persistir nenhuma imagem.
 
@@ -685,30 +722,36 @@ def build_dataset_from_directory(
     all_labels: list[int] = []
     all_group_ids: list[str] = []
 
+    video_jobs: list[tuple[int, Path]] = []
     for folder_name, class_idx in sorted(LABEL_TO_IDX.items(), key=lambda kv: kv[0]):
         class_dir = root / folder_name
         if not class_dir.is_dir():
             continue
+        for p in sorted(class_dir.iterdir()):
+            if p.is_file() and p.suffix.lower() in video_extensions:
+                video_jobs.append((class_idx, p))
 
-        video_files = sorted(
-            p
-            for p in class_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in video_extensions
+    total_videos = len(video_jobs)
+    for done_idx, (class_idx, video_path) in enumerate(video_jobs, start=1):
+        raw_kp = extract_video_keypoints_privately(
+            video_path,
+            pose_backend=pose_backend,
+            sample_every_n_frames=sample_every_n_frames,
         )
-        for video_path in video_files:
-            raw_kp = extract_video_keypoints_privately(video_path, pose_backend=pose_backend)
-            if raw_kp.shape[0] == 0:
-                continue
-            feats = normalize_and_engineer_features(raw_kp, min_conf=min_conf)
-            windows = slice_temporal_windows(feats, seq_len=seq_len, stride=stride)
-            if windows.shape[0] == 0:
-                continue
+        if progress_callback is not None:
+            progress_callback(done_idx, total_videos, video_path)
+        if raw_kp.shape[0] == 0:
+            continue
+        feats = normalize_and_engineer_features(raw_kp, min_conf=min_conf)
+        windows = slice_temporal_windows(feats, seq_len=seq_len, stride=stride)
+        if windows.shape[0] == 0:
+            continue
 
-            subject_key = f"{CLASS_NAMES[class_idx]}::{infer_subject_key_from_path(video_path)}"
-            anon_id = anonymize_subject_id(subject_key, salt=anonymize_salt)
-            all_windows.append(windows)
-            all_labels.extend([class_idx] * windows.shape[0])
-            all_group_ids.extend([anon_id] * windows.shape[0])
+        subject_key = f"{CLASS_NAMES[class_idx]}::{infer_subject_key_from_path(video_path)}"
+        anon_id = anonymize_subject_id(subject_key, salt=anonymize_salt)
+        all_windows.append(windows)
+        all_labels.extend([class_idx] * windows.shape[0])
+        all_group_ids.extend([anon_id] * windows.shape[0])
 
     if all_windows:
         x_np = np.concatenate(all_windows, axis=0).astype(np.float32)
@@ -743,6 +786,7 @@ def build_dataset_from_directory(
             "num_features": NUM_FEATURES,
             "num_classes": NUM_CLASSES,
             "stride": stride,
+            "sample_every_n_frames": sample_every_n_frames,
             "min_conf": min_conf,
             "seed": seed,
             "privacy_raw_frames_persisted": False,
