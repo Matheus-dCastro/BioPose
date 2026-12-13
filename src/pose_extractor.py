@@ -231,15 +231,16 @@ class YoloPoseBackend:
 
     def extract_frame_keypoints(self, frame_bgr: np.ndarray) -> np.ndarray:
         model = self._ensure_loaded()
-        use_half = self.device.startswith("cuda")
-        results = model.predict(
-            source=frame_bgr,
-            device=self.device,
-            half=use_half,
-            conf=self.conf_threshold,
-            verbose=False,
-            save=False,
-        )
+        predict_kwargs: dict[str, Any] = {
+            "source": frame_bgr,
+            "device": self.device,
+            "conf": self.conf_threshold,
+            "verbose": False,
+            "save": False,
+        }
+        if self.device.startswith("cuda"):
+            predict_kwargs["half"] = True
+        results = model.predict(**predict_kwargs)
         if not results or results[0].keypoints is None or len(results[0].keypoints) == 0:
             return np.zeros((NUM_KEYPOINTS, 3), dtype=np.float32)
 
@@ -559,6 +560,8 @@ def flip_pose_window_anatomically(window_or_batch: torch.Tensor) -> torch.Tensor
     """Espelha horizontalmente a janela de pose trocando articulações esquerda/direita."""
     flipped = window_or_batch[..., list(FLIP_FEATURE_INDICES)].clone()
     flipped[..., list(X_COORD_FEATURE_INDICES)] *= -1.0
+    # `posture_hip_line_sag_norm` (índice 94) usa produto vetorial 2D: sinal inverte sob reflexão X
+    flipped[..., 94] *= -1.0
     return flipped
 
 
@@ -645,7 +648,9 @@ def build_dataset_from_directory(
     val_ratio: float = 0.15,
     test_ratio: float = 0.15,
     seed: int = 42,
+    sample_every_n_frames: int = 1,
     video_extensions: tuple[str, ...] = (".mp4", ".avi", ".mov", ".mkv", ".webm"),
+    progress_callback: Callable[[int, int, Path], None] | None = None,
 ) -> dict[str, Any]:
     """Processa `data/raw/<classe>/*` em `biopose_dataset.pt` sem persistir nenhuma imagem.
 
@@ -661,30 +666,36 @@ def build_dataset_from_directory(
     all_labels: list[int] = []
     all_group_ids: list[str] = []
 
+    video_jobs: list[tuple[int, Path]] = []
     for folder_name, class_idx in sorted(LABEL_TO_IDX.items(), key=lambda kv: kv[0]):
         class_dir = root / folder_name
         if not class_dir.is_dir():
             continue
+        for p in sorted(class_dir.iterdir()):
+            if p.is_file() and p.suffix.lower() in video_extensions:
+                video_jobs.append((class_idx, p))
 
-        video_files = sorted(
-            p
-            for p in class_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in video_extensions
+    total_videos = len(video_jobs)
+    for done_idx, (class_idx, video_path) in enumerate(video_jobs, start=1):
+        raw_kp = extract_video_keypoints_privately(
+            video_path,
+            pose_backend=pose_backend,
+            sample_every_n_frames=sample_every_n_frames,
         )
-        for video_path in video_files:
-            raw_kp = extract_video_keypoints_privately(video_path, pose_backend=pose_backend)
-            if raw_kp.shape[0] == 0:
-                continue
-            feats = normalize_and_engineer_features(raw_kp, min_conf=min_conf)
-            windows = slice_temporal_windows(feats, seq_len=seq_len, stride=stride)
-            if windows.shape[0] == 0:
-                continue
+        if progress_callback is not None:
+            progress_callback(done_idx, total_videos, video_path)
+        if raw_kp.shape[0] == 0:
+            continue
+        feats = normalize_and_engineer_features(raw_kp, min_conf=min_conf)
+        windows = slice_temporal_windows(feats, seq_len=seq_len, stride=stride)
+        if windows.shape[0] == 0:
+            continue
 
-            subject_key = f"{CLASS_NAMES[class_idx]}::{infer_subject_key_from_path(video_path)}"
-            anon_id = anonymize_subject_id(subject_key, salt=anonymize_salt)
-            all_windows.append(windows)
-            all_labels.extend([class_idx] * windows.shape[0])
-            all_group_ids.extend([anon_id] * windows.shape[0])
+        subject_key = f"{CLASS_NAMES[class_idx]}::{infer_subject_key_from_path(video_path)}"
+        anon_id = anonymize_subject_id(subject_key, salt=anonymize_salt)
+        all_windows.append(windows)
+        all_labels.extend([class_idx] * windows.shape[0])
+        all_group_ids.extend([anon_id] * windows.shape[0])
 
     if all_windows:
         x_np = np.concatenate(all_windows, axis=0).astype(np.float32)
@@ -719,6 +730,7 @@ def build_dataset_from_directory(
             "num_features": NUM_FEATURES,
             "num_classes": NUM_CLASSES,
             "stride": stride,
+            "sample_every_n_frames": sample_every_n_frames,
             "min_conf": min_conf,
             "seed": seed,
             "privacy_raw_frames_persisted": False,
