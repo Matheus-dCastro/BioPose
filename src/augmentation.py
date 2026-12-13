@@ -28,15 +28,11 @@ HIP_LINE_SAG_IDX = 94  # Produto vetorial 2D com sinal: muda de sinal ao espelha
 def apply_anatomical_horizontal_flip(window: torch.Tensor) -> torch.Tensor:
     """Espelha a pose horizontalmente trocando lado esquerdo <-> direito.
 
-    Além de inverter as coordenadas/velocidades em X e permutar os pares
-    simétricos (ombro esq <-> dir, joelho esq <-> dir, etc.), inverte também
-    o sinal de `posture_hip_line_sag_norm` (índice 94), pois o produto vetorial
-    2D muda de sinal sob reflexão no eixo X.
+    Delega para `flip_pose_window_anatomically` (que permuta os pares simétricos,
+    inverte o eixo X nas coordenadas/velocidades e já ajusta o sinal de
+    `posture_hip_line_sag_norm` no índice 94).
     """
-    flipped = flip_pose_window_anatomically(window)
-    if flipped.shape[-1] > HIP_LINE_SAG_IDX:
-        flipped[..., HIP_LINE_SAG_IDX] = -flipped[..., HIP_LINE_SAG_IDX]
-    return flipped
+    return flip_pose_window_anatomically(window)
 
 
 def apply_gaussian_jitter(
