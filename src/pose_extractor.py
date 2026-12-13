@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
 import hmac
+import json
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -801,3 +803,205 @@ class BioPoseWindowDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         if self.transform is not None:
             sample_x = self.transform(sample_x)
         return sample_x, self.y[idx]
+
+
+def validate_dataset_payload(
+    payload: dict[str, Any],
+    raise_on_error: bool = True,
+) -> dict[str, Any]:
+    """Valida integridade, shapes e ausência de *data leakage* do `biopose_dataset.pt`."""
+    errors: list[str] = []
+
+    for required_key in ("X", "y", "subject_or_video_id", "splits"):
+        if required_key not in payload:
+            errors.append(f"Chave obrigatória ausente no dataset: {required_key!r}.")
+
+    if errors:
+        report = {"is_valid": False, "errors": errors}
+        if raise_on_error:
+            raise ValueError("; ".join(errors))
+        return report
+
+    x = payload["X"]
+    y = payload["y"]
+    group_ids: list[str] = list(payload["subject_or_video_id"])
+    splits: dict[str, list[int]] = payload["splits"]
+
+    if not isinstance(x, torch.Tensor) or x.ndim != 3:
+        errors.append(f"X deve ser tensor 3D [N, T, F]; recebido {type(x).__name__}.")
+    if not isinstance(y, torch.Tensor) or y.ndim != 1:
+        errors.append(f"y deve ser tensor 1D [N]; recebido {type(y).__name__}.")
+
+    if not errors:
+        n_samples, seq_len, num_features = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+        if int(y.shape[0]) != n_samples:
+            errors.append(f"Incompatibilidade N: X tem {n_samples}, y tem {int(y.shape[0])}.")
+        if len(group_ids) != n_samples:
+            errors.append(
+                f"Incompatibilidade N: X tem {n_samples}, subject_or_video_id tem {len(group_ids)}."
+            )
+        if num_features != NUM_FEATURES:
+            errors.append(
+                f"Número de features F inválido: esperado {NUM_FEATURES}, recebido {num_features}."
+            )
+        if n_samples > 0:
+            if not bool(torch.isfinite(x).all()):
+                errors.append("Tensor X contém valores NaN ou Inf.")
+            y_min, y_max = int(y.min().item()), int(y.max().item())
+            if y_min < 0 or y_max >= NUM_CLASSES:
+                errors.append(
+                    f"Rótulos em y fora do intervalo [0, {NUM_CLASSES - 1}]: [{y_min}, {y_max}]."
+                )
+    else:
+        n_samples, seq_len, num_features = 0, 0, 0
+
+    split_names = ("train", "val", "test")
+    split_index_sets: dict[str, set[int]] = {}
+    split_group_sets: dict[str, set[str]] = {}
+
+    for name in split_names:
+        if name not in splits:
+            errors.append(f"Split obrigatório ausente: {name!r}.")
+            split_index_sets[name] = set()
+            split_group_sets[name] = set()
+            continue
+        idxs = list(splits[name])
+        if len(idxs) != len(set(idxs)):
+            errors.append(f"Split {name!r} contém índices duplicados.")
+        out_of_range = [i for i in idxs if i < 0 or i >= n_samples]
+        if out_of_range:
+            errors.append(f"Split {name!r} contém {len(out_of_range)} índices fora de [0, {n_samples}).")
+        idx_set = {i for i in idxs if 0 <= i < n_samples}
+        split_index_sets[name] = idx_set
+        split_group_sets[name] = {group_ids[i] for i in idx_set if i < len(group_ids)}
+
+    # Verificação de disjunção de índices e de grupos (Zero Data Leakage)
+    has_leakage = False
+    for a, b in (("train", "val"), ("train", "test"), ("val", "test")):
+        overlap_idx = split_index_sets[a] & split_index_sets[b]
+        if overlap_idx:
+            has_leakage = True
+            errors.append(f"Vazamento de índices entre {a!r} e {b!r}: {len(overlap_idx)} sobrepostos.")
+        overlap_grp = split_group_sets[a] & split_group_sets[b]
+        if overlap_grp:
+            has_leakage = True
+            errors.append(
+                f"Vazamento de subject_or_video_id entre {a!r} e {b!r}: {len(overlap_grp)} grupos."
+            )
+
+    class_distribution: dict[str, int] = {name: 0 for name in CLASS_NAMES}
+    split_class_distribution: dict[str, dict[str, int]] = {
+        s: {name: 0 for name in CLASS_NAMES} for s in split_names
+    }
+    if isinstance(y, torch.Tensor) and y.ndim == 1 and int(y.shape[0]) == n_samples:
+        for c_idx, c_name in enumerate(CLASS_NAMES):
+            class_distribution[c_name] = int((y == c_idx).sum().item())
+        for s_name in split_names:
+            idxs = sorted(split_index_sets[s_name])
+            if idxs:
+                y_sub = y[torch.as_tensor(idxs, dtype=torch.long)]
+                for c_idx, c_name in enumerate(CLASS_NAMES):
+                    split_class_distribution[s_name][c_name] = int((y_sub == c_idx).sum().item())
+
+    report: dict[str, Any] = {
+        "is_valid": len(errors) == 0,
+        "has_leakage": has_leakage,
+        "total_windows": n_samples,
+        "seq_len": seq_len,
+        "num_features": num_features,
+        "num_unique_groups": len(set(group_ids)),
+        "split_counts": {s: len(split_index_sets[s]) for s in split_names},
+        "split_unique_groups": {s: len(split_group_sets[s]) for s in split_names},
+        "class_distribution": class_distribution,
+        "split_class_distribution": split_class_distribution,
+        "privacy_raw_frames_persisted": bool(
+            payload.get("config", {}).get("privacy_raw_frames_persisted", False)
+        ),
+        "errors": errors,
+    }
+    if raise_on_error and errors:
+        raise ValueError("Validação do dataset BioPose falhou: " + "; ".join(errors))
+    return report
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m src.pose_extractor",
+        description=(
+            "Extrai keypoints (Privacidade por Design), gera data/processed/biopose_dataset.pt "
+            "com split sem data leakage e valida o contrato de P1."
+        ),
+    )
+    parser.add_argument(
+        "--raw-dir",
+        type=Path,
+        default=Path("data/raw"),
+        help="Diretório contendo subpastas por classe (ex.: squat_correto, squat_erro...).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("data/processed/biopose_dataset.pt"),
+        help="Caminho de saída do dataset unificado (.pt).",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("yolo", "mediapipe"),
+        default="yolo",
+        help="Backend de extração de pose (padrão: yolo).",
+    )
+    parser.add_argument(
+        "--yolo-weights",
+        type=str,
+        default="yolo11n-pose.pt",
+        help="Pesos do modelo YOLO-pose.",
+    )
+    parser.add_argument("--seq-len", type=int, default=DEFAULT_SEQ_LEN)
+    parser.add_argument("--stride", type=int, default=16)
+    parser.add_argument("--min-conf", type=float, default=0.25)
+    parser.add_argument("--val-ratio", type=float, default=0.15)
+    parser.add_argument("--test-ratio", type=float, default=0.15)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", type=str, default=None)
+    parser.add_argument(
+        "--validate-only",
+        action="store_true",
+        help="Apenas carrega --output e valida o contrato sem reprocessar vídeos.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_cli_parser()
+    args = parser.parse_args(argv)
+
+    if args.validate_only:
+        payload = load_processed_dataset(args.output)
+        report = validate_dataset_payload(payload, raise_on_error=False)
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0 if report["is_valid"] else 1
+
+    backend = create_pose_backend(
+        backend=args.backend,
+        yolo_weights=args.yolo_weights,
+        device=args.device,
+    )
+    payload = build_dataset_from_directory(
+        raw_dir=args.raw_dir,
+        pose_backend=backend,
+        seq_len=args.seq_len,
+        stride=args.stride,
+        min_conf=args.min_conf,
+        val_ratio=args.val_ratio,
+        test_ratio=args.test_ratio,
+        seed=args.seed,
+    )
+    report = validate_dataset_payload(payload, raise_on_error=True)
+    saved = save_processed_dataset(payload, args.output)
+    print(f"[BioPose P1] Dataset salvo em: {saved}")
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
