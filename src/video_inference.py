@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import argparse
+import json
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -197,9 +199,7 @@ def count_repetitions(
     for t, a in enumerate(angle):
         if state == "extended" and a < low:
             state = "flexed"
-            rep_start_flex = t
-            if not reps or rep_start < rep_start_flex:
-                rep_start = max(rep_start, 0)
+            rep_start = t
         elif state == "flexed" and a > high:
             state = "extended"
             if t - rep_start >= min_rep_frames:
@@ -262,6 +262,46 @@ def _draw_hud(
         canvas, f"Reps limpas: {clean_reps} | Reps com roubo: {cheat_reps}", (12, 58),
         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (240, 240, 240), 2, cv2.LINE_AA,
     )
+
+
+def select_diagnostic_color(
+    class_name: str,
+    confidence: float,
+    uncertainty_threshold: float = 0.45,
+) -> tuple[int, int, int]:
+    """Escolhe cor BGR do esqueleto: verde (limpo), vermelho (compensação) ou amarelo (incerto)."""
+    if confidence < uncertainty_threshold:
+        return COLOR_UNCERTAIN_BGR
+    if is_error_class(class_name):
+        return COLOR_ERROR_BGR
+    return COLOR_CLEAN_BGR
+
+
+def annotate_frame_realtime(
+    frame_bgr: np.ndarray,
+    keypoints: np.ndarray,
+    class_name: str,
+    confidence: float,
+    clean_reps: int = 0,
+    cheat_reps: int = 0,
+    uncertainty_threshold: float = 0.45,
+    min_conf: float = 0.25,
+    skeleton_only: bool = False,
+) -> np.ndarray:
+    """Desenha esqueleto colorido + HUD sobre um frame (ou fundo neutro em modo privacidade)."""
+    if skeleton_only:
+        h, w = frame_bgr.shape[:2]
+        canvas = np.full((h, w, 3), 30, dtype=np.uint8)
+    else:
+        canvas = frame_bgr.copy()
+    color = select_diagnostic_color(
+        class_name=class_name,
+        confidence=confidence,
+        uncertainty_threshold=uncertainty_threshold,
+    )
+    draw_skeleton(canvas, keypoints, color, min_conf=min_conf)
+    _draw_hud(canvas, class_name, confidence, clean_reps, cheat_reps, color)
+    return canvas
 
 
 class VideoPoseInferencer:
@@ -455,10 +495,88 @@ def run_video_inference(
     output_path: str | Path | None = None,
     pose_backend_name: str = "yolo",
     skeleton_only: bool = False,
+    render: bool = True,
     device: str | None = None,
 ) -> VideoInferenceResult:
     """Atalho de alto nível para o `app.py` (P3): `vídeo -> (resultado, vídeo anotado)`."""
     inferencer = VideoPoseInferencer.from_checkpoint(
         checkpoint_path, pose_backend_name=pose_backend_name, device=device
     )
-    return inferencer.run(video_path, output_path=output_path, skeleton_only=skeleton_only)
+    return inferencer.run(
+        video_path,
+        output_path=output_path,
+        render=render,
+        skeleton_only=skeleton_only,
+    )
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m src.video_inference",
+        description="Executa inferência biomecânica em vídeo novo com esqueleto colorido (P1).",
+    )
+    parser.add_argument("video", type=Path, help="Caminho do vídeo de entrada.")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=Path("models/pose_transformer_best.pt"),
+        help="Checkpoint .pt do modelo treinado.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Caminho do vídeo anotado (.mp4). Se omitido, usa arquivo temporário.",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("yolo", "mediapipe"),
+        default="yolo",
+        help="Backend de extração de pose.",
+    )
+    parser.add_argument(
+        "--skeleton-only",
+        action="store_true",
+        help="Renderiza apenas o esqueleto sobre fundo escuro (Privacidade por Design).",
+    )
+    parser.add_argument(
+        "--no-render",
+        action="store_true",
+        help="Executa apenas o diagnóstico sem gerar vídeo anotado.",
+    )
+    parser.add_argument("--device", type=str, default=None)
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Salva o diagnóstico estruturado em JSON.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_cli_parser()
+    args = parser.parse_args(argv)
+
+    result = run_video_inference(
+        video_path=args.video,
+        checkpoint_path=args.checkpoint,
+        output_path=args.output,
+        pose_backend_name=args.backend,
+        skeleton_only=args.skeleton_only,
+        render=not args.no_render,
+        device=args.device,
+    )
+    payload = result.to_dict()
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
