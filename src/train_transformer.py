@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import argparse
+import json
 import math
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,7 @@ from torch.utils.data import DataLoader
 from src.architectures import (
     BasePoseClassifier,
     PoseTransformerEncoder,
+    load_trained_checkpoint,
     save_model_checkpoint,
 )
 from src.pose_extractor import (
@@ -25,6 +28,8 @@ from src.pose_extractor import (
     NUM_CLASSES,
     NUM_FEATURES,
     BioPoseWindowDataset,
+    load_processed_dataset,
+    validate_dataset_payload,
 )
 
 
@@ -185,6 +190,9 @@ def train_pose_transformer(
     cfg = config or TransformerTrainConfig()
     set_global_seed(cfg.seed)
 
+    if "subject_or_video_id" in dataset_payload:
+        validate_dataset_payload(dataset_payload, raise_on_error=True)
+
     target_device = torch.device(
         device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
     )
@@ -314,6 +322,18 @@ def train_pose_transformer(
         model.load_state_dict(best_state)
     model.eval()
 
+    test_metrics: dict[str, Any] | None = None
+    test_indices = splits.get("test", [])
+    if test_indices:
+        test_ds = BioPoseWindowDataset(x_all, y_all, indices=test_indices)
+        test_loader = DataLoader(
+            test_ds,
+            batch_size=cfg.batch_size,
+            shuffle=False,
+            pin_memory=(target_device.type == "cuda"),
+        )
+        test_metrics = evaluate_pose_model(model, test_loader, criterion, target_device)
+
     saved_path: Path | None = None
     if checkpoint_path is not None:
         saved_path = save_model_checkpoint(
@@ -323,6 +343,7 @@ def train_pose_transformer(
                 "best_epoch": best_epoch,
                 "best_val_macro_f1": best_val_f1,
                 "val_metrics": best_val_metrics,
+                "test_metrics": test_metrics,
                 "train_config": asdict(cfg),
                 "history": history,
             },
@@ -333,7 +354,128 @@ def train_pose_transformer(
         "best_epoch": best_epoch,
         "best_val_macro_f1": best_val_f1,
         "val_metrics": best_val_metrics,
+        "test_metrics": test_metrics,
         "history": history,
         "checkpoint_path": str(saved_path) if saved_path is not None else None,
         "trainable_params": model.count_trainable_parameters(),
     }
+
+
+def evaluate_checkpoint_on_split(
+    checkpoint_path: str | Path,
+    dataset_payload: dict[str, Any],
+    split: str = "test",
+    batch_size: int = 32,
+    device: str | torch.device | None = None,
+) -> dict[str, Any]:
+    """Carrega um checkpoint `.pt` e avalia no split especificado (`val` ou `test`)."""
+    splits: dict[str, list[int]] = dataset_payload["splits"]
+    if split not in splits:
+        raise ValueError(f"Split {split!r} ausente no dataset. Disponíveis: {sorted(splits)}.")
+    indices = splits[split]
+    if not indices:
+        raise ValueError(f"Split {split!r} está vazio no dataset.")
+
+    target_device = torch.device(
+        device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    model, _ = load_trained_checkpoint(checkpoint_path, device=target_device)
+    ds = BioPoseWindowDataset(dataset_payload["X"], dataset_payload["y"], indices=indices)
+    loader = DataLoader(
+        ds,
+        batch_size=batch_size,
+        shuffle=False,
+        pin_memory=(target_device.type == "cuda"),
+    )
+    criterion = nn.CrossEntropyLoss()
+    return evaluate_pose_model(model, loader, criterion, target_device)
+
+
+def save_training_report(result: dict[str, Any], output_path: str | Path) -> Path:
+    """Exporta métricas, histórico e caminho do checkpoint em JSON (sem o objeto PyTorch)."""
+    dst = Path(output_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    serializable = {k: v for k, v in result.items() if k != "model"}
+    dst.write_text(json.dumps(serializable, indent=2, ensure_ascii=False), encoding="utf-8")
+    return dst
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m src.train_transformer",
+        description="Treina o PoseTransformerEncoder (P1) e salva o melhor checkpoint .pt.",
+    )
+    parser.add_argument(
+        "--dataset",
+        type=Path,
+        default=Path("data/processed/biopose_dataset.pt"),
+        help="Caminho para o dataset processado (.pt).",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=Path("models/pose_transformer_best.pt"),
+        help="Caminho para salvar o melhor checkpoint (.pt).",
+    )
+    parser.add_argument(
+        "--report-json",
+        type=Path,
+        default=Path("models/pose_transformer_metrics.json"),
+        help="Caminho opcional para exportar métricas e histórico em JSON.",
+    )
+    parser.add_argument("--epochs", type=int, default=45)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=8e-4)
+    parser.add_argument("--weight-decay", type=float, default=1e-2)
+    parser.add_argument("--d-model", type=int, default=128)
+    parser.add_argument("--nhead", type=int, default=4)
+    parser.add_argument("--num-layers", type=int, default=3)
+    parser.add_argument("--dim-feedforward", type=int, default=256)
+    parser.add_argument("--dropout", type=float, default=0.15)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--no-amp", action="store_true", help="Desabilita mixed precision FP16.")
+    parser.add_argument("--device", type=str, default=None)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_cli_parser()
+    args = parser.parse_args(argv)
+
+    payload = load_processed_dataset(args.dataset)
+    cfg = TransformerTrainConfig(
+        d_model=args.d_model,
+        nhead=args.nhead,
+        num_layers=args.num_layers,
+        dim_feedforward=args.dim_feedforward,
+        dropout=args.dropout,
+        batch_size=args.batch_size,
+        epochs=args.epochs,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        use_amp_fp16=not args.no_amp,
+        seed=args.seed,
+    )
+    result = train_pose_transformer(
+        dataset_payload=payload,
+        config=cfg,
+        checkpoint_path=args.checkpoint,
+        device=args.device,
+    )
+    if args.report_json is not None:
+        save_training_report(result, args.report_json)
+
+    summary = {
+        "checkpoint_path": result["checkpoint_path"],
+        "trainable_params": result["trainable_params"],
+        "best_epoch": result["best_epoch"],
+        "best_val_macro_f1": result["best_val_macro_f1"],
+        "val_metrics": result["val_metrics"],
+        "test_metrics": result["test_metrics"],
+    }
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
