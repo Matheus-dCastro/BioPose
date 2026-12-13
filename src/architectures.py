@@ -172,16 +172,14 @@ class PoseTransformerEncoder(BasePoseClassifier):
     def _slice_or_interpolate_pos_embedding(self, seq_len: int) -> torch.Tensor:
         if seq_len <= self.max_seq_len:
             return self.pos_embedding[:, :seq_len, :]
-        # Interpola suavemente ao longo do tempo se a janela for maior que max_seq_len
-        pos_t = self.pos_embedding.transpose(1, 2)  # [1, d_model, max_seq_len]
+        pos_t = self.pos_embedding.transpose(1, 2)
         interp = F.interpolate(pos_t, size=seq_len, mode="linear", align_corners=False)
         return interp.transpose(1, 2)
 
     @staticmethod
     def _infer_padding_mask(x: torch.Tensor) -> torch.Tensor | None:
-        """Detecta frames inteiramente zerados `[B, T]` (`True` onde deve ser ignorado)."""
-        zero_frames = torch.all(torch.abs(x) < 1e-7, dim=-1)  # [B, T]
-        # Garante que nenhuma amostra tenha todos os frames mascarados (evita NaN no Softmax)
+        """Detecta frames inteiramente zerados `[B, T]`."""
+        zero_frames = torch.all(torch.abs(x) < 1e-7, dim=-1)
         all_masked = torch.all(zero_frames, dim=-1)
         if torch.any(all_masked):
             zero_frames = zero_frames.clone()
@@ -268,7 +266,7 @@ MODEL_REGISTRY: dict[str, type[BasePoseClassifier]] = {
 
 
 def register_architecture(name: str, cls: type[BasePoseClassifier]) -> None:
-    """Permite que módulos de P2 registrem `TemporalStatsMLP` e `BiGRUClassifier` dinamicamente."""
+    """Registra uma arquitetura no registro global de modelos."""
     MODEL_REGISTRY[name.strip().lower()] = cls
 
 
@@ -288,7 +286,7 @@ def save_model_checkpoint(
     output_path: str | Path,
     extra_metadata: dict[str, Any] | None = None,
 ) -> Path:
-    """Salva pesos `.pt` com metadados auto-contidos para o Notebook e para o `app.py` (P3)."""
+    """Salva pesos `.pt` com metadados para reconstrução do modelo."""
     dst = Path(output_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {

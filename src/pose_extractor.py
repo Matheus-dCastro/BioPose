@@ -28,7 +28,6 @@ NUM_CLASSES: int = len(CLASS_NAMES)
 IDX_TO_LABEL: dict[int, str] = dict(enumerate(CLASS_NAMES))
 LABEL_TO_IDX: dict[str, int] = {
     **{name: idx for idx, name in enumerate(CLASS_NAMES)},
-    # Aliases previstos na PROPOSTA_1.md (Seção 2.1) para Desenvolvimento/Flexão
     "press_correto": 4,
     "press_erro": 5,
 }
@@ -54,7 +53,6 @@ COCO_KEYPOINT_NAMES: tuple[str, ...] = (
 )
 NUM_KEYPOINTS: int = len(COCO_KEYPOINT_NAMES)
 
-# Arestas anatômicas para renderização do esqueleto no vídeo (P1 / app.py)
 COCO_SKELETON_EDGES: tuple[tuple[int, int], ...] = (
     (0, 1),
     (0, 2),
@@ -74,7 +72,6 @@ COCO_SKELETON_EDGES: tuple[tuple[int, int], ...] = (
     (14, 16),
 )
 
-# Pares simétricos (esquerda <-> direita) para espelhamento anatômico (Data Augmentation P3)
 COCO_LEFT_RIGHT_PAIRS: tuple[tuple[int, int], ...] = (
     (1, 2),  # eyes
     (3, 4),  # ears
@@ -86,7 +83,6 @@ COCO_LEFT_RIGHT_PAIRS: tuple[tuple[int, int], ...] = (
     (15, 16),  # ankles
 )
 
-# Mapeamento dos 33 landmarks do MediaPipe Pose para os 17 keypoints COCO
 MEDIAPIPE_TO_COCO17_INDICES: tuple[int, ...] = (
     0,  # nose
     2,  # left_eye
@@ -107,7 +103,6 @@ MEDIAPIPE_TO_COCO17_INDICES: tuple[int, ...] = (
     28,  # right_ankle
 )
 
-# Triplas (A, Vértice B, C) dos 8 ângulos articulares principais
 JOINT_ANGLE_SPECS: tuple[tuple[str, int, int, int], ...] = (
     ("angle_left_knee", 11, 13, 15),
     ("angle_right_knee", 12, 14, 16),
@@ -141,22 +136,19 @@ def _build_feature_names() -> tuple[str, ...]:
 
 
 def _build_flip_feature_permutation() -> tuple[int, ...]:
-    """Gera permutação exata das 96 features ao espelhar esquerda <-> direita (`flip_idx` para P3)."""
+    """Gera a permutação das 96 features ao espelhar esquerda e direita."""
     perm = list(range(96))
     for left_kp, right_kp in COCO_LEFT_RIGHT_PAIRS:
-        # 1. Coordenadas normalizadas (x, y) em [0..33]
         perm[2 * left_kp], perm[2 * right_kp] = perm[2 * right_kp], perm[2 * left_kp]
         perm[2 * left_kp + 1], perm[2 * right_kp + 1] = (
             perm[2 * right_kp + 1],
             perm[2 * left_kp + 1],
         )
-        # 2. Confianças em [34..50]
         c_offset = 34
         perm[c_offset + left_kp], perm[c_offset + right_kp] = (
             perm[c_offset + right_kp],
             perm[c_offset + left_kp],
         )
-        # 3. Velocidades (dx, dy) em [51..84]
         v_offset = 51
         perm[v_offset + 2 * left_kp], perm[v_offset + 2 * right_kp] = (
             perm[v_offset + 2 * right_kp],
@@ -166,7 +158,6 @@ def _build_flip_feature_permutation() -> tuple[int, ...]:
             perm[v_offset + 2 * right_kp + 1],
             perm[v_offset + 2 * left_kp + 1],
         )
-    # 4. Ângulos bilaterais em [85..92]: pares consecutivos (left, right)
     a_offset = 85
     for pair_idx in range(4):
         l_idx = a_offset + 2 * pair_idx
@@ -183,13 +174,8 @@ X_COORD_FEATURE_INDICES: tuple[int, ...] = tuple(2 * k for k in range(NUM_KEYPOI
     51 + 2 * k for k in range(NUM_KEYPOINTS)
 )
 
-# ==============================================================================
-# 3. Privacidade por Design (LGPD — compatível com mascaramento PII do Sentinela)
-# ==============================================================================
-
-
 def anonymize_subject_id(raw_identifier: str, salt: str = "biopose-lgpd-imd1114") -> str:
-    """Converte identificadores de vídeo/sujeito em hash irreversível HMAC-SHA256 (LGPD)."""
+    """Converte identificadores de vídeo/sujeito em hash irreversível HMAC-SHA256."""
     cleaned = raw_identifier.strip().lower()
     if not cleaned:
         raise ValueError("Identificador bruto para anonimização não pode ser vazio.")
@@ -213,11 +199,6 @@ def infer_subject_key_from_path(video_path: Path) -> str:
     if match:
         return match.group(1)
     return stem
-
-
-# ==============================================================================
-# 4. Backends de Extração de Keypoints em Memória (YOLO11n-pose & MediaPipe)
-# ==============================================================================
 
 
 class PoseFrameBackend(Protocol):
@@ -272,9 +253,12 @@ class YoloPoseBackend:
         else:
             conf = np.ones((xy.shape[0], NUM_KEYPOINTS), dtype=np.float32)
 
-        # Seleciona a pessoa em primeiro plano (maior área aproximada * confiança média)
         person_idx = 0
-        if xy.shape[0] > 1 and results[0].boxes is not None and len(results[0].boxes) == xy.shape[0]:
+        if (
+            xy.shape[0] > 1
+            and results[0].boxes is not None
+            and len(results[0].boxes) == xy.shape[0]
+        ):
             boxes_xyxy = results[0].boxes.xyxy.detach().cpu().numpy()
             areas = np.maximum(boxes_xyxy[:, 2] - boxes_xyxy[:, 0], 1.0) * np.maximum(
                 boxes_xyxy[:, 3] - boxes_xyxy[:, 1],
@@ -406,15 +390,13 @@ def normalize_and_engineer_features(
     xy = kp[:, :, :2]  # (L, 17, 2)
     conf = np.clip(kp[:, :, 2], 0.0, 1.0)  # (L, 17)
 
-    hip_center = 0.5 * (xy[:, 11, :] + xy[:, 12, :])  # (L, 2)
-    shoulder_center = 0.5 * (xy[:, 5, :] + xy[:, 6, :])  # (L, 2)
-    ankle_center = 0.5 * (xy[:, 15, :] + xy[:, 16, :])  # (L, 2)
+    hip_center = 0.5 * (xy[:, 11, :] + xy[:, 12, :])
+    shoulder_center = 0.5 * (xy[:, 5, :] + xy[:, 6, :])
 
-    centered_xy = xy - hip_center[:, None, :]  # (L, 17, 2)
-    torso_vec = shoulder_center - hip_center  # (L, 2)
-    torso_len = np.linalg.norm(torso_vec, axis=-1)  # (L,)
+    centered_xy = xy - hip_center[:, None, :]
+    torso_vec = shoulder_center - hip_center
+    torso_len = np.linalg.norm(torso_vec, axis=-1)
 
-    # Fallback robusto caso o tronco esteja muito curto/ocluído em frames isolados
     valid_torso = torso_len[torso_len > 1e-2]
     fallback_scale = float(np.median(valid_torso)) if valid_torso.size > 0 else 1.0
     fallback_scale = max(fallback_scale, 1e-2)
@@ -426,12 +408,10 @@ def normalize_and_engineer_features(
         coord_clip,
     ).astype(np.float32)
 
-    # Velocidade frame a frame no espaço invariante
     vel_xy = np.zeros_like(norm_xy)
     if num_frames > 1:
         vel_xy[1:] = norm_xy[1:] - norm_xy[:-1]
 
-    # 8 ângulos articulares normalizados em [0, 1]
     angles_list: list[np.ndarray] = []
     for _, idx_a, idx_b, idx_c in JOINT_ANGLE_SPECS:
         ang = compute_joint_angle_normalized(
@@ -440,9 +420,8 @@ def normalize_and_engineer_features(
             norm_xy[:, idx_c, :],
         )
         angles_list.append(ang)
-    angles_mat = np.stack(angles_list, axis=-1)  # (L, 8)
+    angles_mat = np.stack(angles_list, axis=-1)
 
-    # Indicador 1: Inclinação do tronco em relação à vertical da imagem (0, -1)
     vertical_up = np.broadcast_to(
         np.array([0.0, -1.0], dtype=np.float32),
         (num_frames, 2),
@@ -455,18 +434,15 @@ def normalize_and_engineer_features(
         vertical_up,
     )
 
-    # Indicador 2: Desalinhamento de quadril na linha ombro-tornozelo (crítico para flexão/prancha)
     norm_ankle_mid = 0.5 * (norm_xy[:, 15, :] + norm_xy[:, 16, :])
     body_axis = norm_ankle_mid - norm_shoulder_mid
     body_axis_len = np.maximum(np.linalg.norm(body_axis, axis=-1), 1e-4)
-    # Distância perpendicular com sinal (2D cross product) entre hip_mid (0,0) e segmento ombro-tornozelo
     cross_2d = (
         norm_shoulder_mid[:, 0] * norm_ankle_mid[:, 1]
         - norm_shoulder_mid[:, 1] * norm_ankle_mid[:, 0]
     )
     hip_line_sag_norm = np.clip(cross_2d / body_axis_len, -2.0, 2.0).astype(np.float32)
 
-    # Indicador 3: Assimetria bilateral articular média
     left_angles = angles_mat[:, 0::2]
     right_angles = angles_mat[:, 1::2]
     bilateral_asymmetry = np.mean(np.abs(left_angles - right_angles), axis=-1).astype(np.float32)
@@ -547,7 +523,7 @@ def extract_video_keypoints_privately(
     sample_every_n_frames: int = 1,
     max_frames: int | None = None,
 ) -> np.ndarray:
-    """Lê um vídeo, extrai keypoints `(L, 17, 3)` em RAM e descarta imediatamente cada frame (LGPD)."""
+    """Lê um vídeo, extrai keypoints `(L, 17, 3)` em RAM e descarta cada frame após uso."""
     path = Path(video_path)
     if not path.is_file():
         raise FileNotFoundError(f"Arquivo de vídeo não encontrado: {path}")
@@ -567,7 +543,6 @@ def extract_video_keypoints_privately(
             if frame_idx % step == 0:
                 kp = pose_backend.extract_frame_keypoints(frame_bgr)
                 keypoints_seq.append(kp)
-            # Descarte explícito do frame bruto em memória (Privacidade por Design)
             del frame_bgr
             frame_idx += 1
             if max_frames is not None and len(keypoints_seq) >= max_frames:
@@ -581,7 +556,7 @@ def extract_video_keypoints_privately(
 
 
 def flip_pose_window_anatomically(window_or_batch: torch.Tensor) -> torch.Tensor:
-    """Utilitário pronto para o Data Augmentation temporal (P3): espelha X e troca esq <-> dir."""
+    """Espelha horizontalmente a janela de pose trocando articulações esquerda/direita."""
     flipped = window_or_batch[..., list(FLIP_FEATURE_INDICES)].clone()
     flipped[..., list(X_COORD_FEATURE_INDICES)] *= -1.0
     return flipped
@@ -619,7 +594,6 @@ def group_stratified_split(
     for idx, gid in enumerate(subject_or_video_ids):
         group_to_indices.setdefault(gid, []).append(idx)
 
-    # Agrupa os grupos pela classe majoritária do vídeo para estratificar por classe
     class_to_groups: dict[int, list[str]] = {}
     for gid, idxs in group_to_indices.items():
         majority_cls = int(np.bincount(labels[idxs]).argmax())
@@ -772,7 +746,7 @@ def load_processed_dataset(dataset_path: str | Path) -> dict[str, Any]:
 
 
 class BioPoseWindowDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
-    """`torch.utils.data.Dataset` compatível com os 3 modelos (`MLP`, `BiGRU`, `PoseTransformer`)."""
+    """Dataset PyTorch compatível com os modelos de classificação temporal."""
 
     def __init__(
         self,
@@ -870,18 +844,21 @@ def validate_dataset_payload(
             errors.append(f"Split {name!r} contém índices duplicados.")
         out_of_range = [i for i in idxs if i < 0 or i >= n_samples]
         if out_of_range:
-            errors.append(f"Split {name!r} contém {len(out_of_range)} índices fora de [0, {n_samples}).")
+            errors.append(
+                f"Split {name!r} contém {len(out_of_range)} índices fora de [0, {n_samples})."
+            )
         idx_set = {i for i in idxs if 0 <= i < n_samples}
         split_index_sets[name] = idx_set
         split_group_sets[name] = {group_ids[i] for i in idx_set if i < len(group_ids)}
 
-    # Verificação de disjunção de índices e de grupos (Zero Data Leakage)
     has_leakage = False
     for a, b in (("train", "val"), ("train", "test"), ("val", "test")):
         overlap_idx = split_index_sets[a] & split_index_sets[b]
         if overlap_idx:
             has_leakage = True
-            errors.append(f"Vazamento de índices entre {a!r} e {b!r}: {len(overlap_idx)} sobrepostos.")
+            errors.append(
+                f"Vazamento de índices entre {a!r} e {b!r}: {len(overlap_idx)} sobrepostos."
+            )
         overlap_grp = split_group_sets[a] & split_group_sets[b]
         if overlap_grp:
             has_leakage = True
@@ -928,8 +905,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m src.pose_extractor",
         description=(
-            "Extrai keypoints (Privacidade por Design), gera data/processed/biopose_dataset.pt "
-            "com split sem data leakage e valida o contrato de P1."
+            "Extrai keypoints sem persistir frames, gera data/processed/biopose_dataset.pt "
+            "com split por grupo e valida o dataset."
         ),
     )
     parser.add_argument(
@@ -998,7 +975,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     report = validate_dataset_payload(payload, raise_on_error=True)
     saved = save_processed_dataset(payload, args.output)
-    print(f"[BioPose P1] Dataset salvo em: {saved}")
+    print(f"Dataset salvo em: {saved}")
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0
 

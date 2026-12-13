@@ -44,7 +44,7 @@ def set_global_seed(seed: int = 42) -> None:
 
 @dataclass
 class TransformerTrainConfig:
-    """Hiperparâmetros padrão do `PoseTransformerEncoder` (P1)."""
+    """Hiperparâmetros de treino do `PoseTransformerEncoder`."""
 
     seq_len: int = DEFAULT_SEQ_LEN
     num_features: int = NUM_FEATURES
@@ -137,7 +137,7 @@ def evaluate_pose_model(
     criterion: nn.Module,
     device: torch.device,
 ) -> dict[str, Any]:
-    """Avalia qualquer `BasePoseClassifier` (`MLP`, `BiGRU` ou `PoseTransformer`) em um DataLoader."""
+    """Avalia um `BasePoseClassifier` em um DataLoader."""
     model.eval()
     total_loss = 0.0
     total_samples = 0
@@ -186,7 +186,7 @@ def train_pose_transformer(
     train_transform: Callable[[torch.Tensor], torch.Tensor] | None = None,
     device: str | torch.device | None = None,
 ) -> dict[str, Any]:
-    """Treina o `PoseTransformerEncoder` (P1) respeitando o split sem vazamento do dataset."""
+    """Treina o `PoseTransformerEncoder` usando o split definido no dataset."""
     cfg = config or TransformerTrainConfig()
     set_global_seed(cfg.seed)
 
@@ -403,7 +403,7 @@ def save_training_report(result: dict[str, Any], output_path: str | Path) -> Pat
 def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m src.train_transformer",
-        description="Treina o PoseTransformerEncoder (P1) e salva o melhor checkpoint .pt.",
+        description="Treina o PoseTransformerEncoder e salva o melhor checkpoint .pt.",
     )
     parser.add_argument(
         "--dataset",

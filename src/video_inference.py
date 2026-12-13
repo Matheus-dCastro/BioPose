@@ -28,16 +28,16 @@ COLOR_CLEAN_BGR: tuple[int, int, int] = (60, 200, 60)
 COLOR_ERROR_BGR: tuple[int, int, int] = (40, 40, 230)
 COLOR_UNCERTAIN_BGR: tuple[int, int, int] = (0, 200, 255)
 
-# Índice da feature de ângulo (0..7 em JOINT_ANGLE_SPECS) usado para contar repetições
-_ANGLE_NAME_TO_POS: dict[str, int] = {name: i for i, (name, _, _, _) in enumerate(JOINT_ANGLE_SPECS)}
-_ANGLE_FEATURE_OFFSET: int = NUM_KEYPOINTS * 2 + NUM_KEYPOINTS + NUM_KEYPOINTS * 2  # 85
+_ANGLE_NAME_TO_POS: dict[str, int] = {
+    name: i for i, (name, _, _, _) in enumerate(JOINT_ANGLE_SPECS)
+}
+_ANGLE_FEATURE_OFFSET: int = NUM_KEYPOINTS * 2 + NUM_KEYPOINTS + NUM_KEYPOINTS * 2
 
 EXERCISE_REP_ANGLES: dict[str, tuple[str, str]] = {
     "squat": ("angle_left_knee", "angle_right_knee"),
     "curl": ("angle_left_elbow", "angle_right_elbow"),
     "pushup": ("angle_left_elbow", "angle_right_elbow"),
 }
-# Limiares de histerese em ângulo normalizado (theta / pi): flexionado < low, estendido > high
 EXERCISE_HYSTERESIS: dict[str, tuple[float, float]] = {
     "squat": (110.0 / 180.0, 155.0 / 180.0),
     "curl": (70.0 / 180.0, 140.0 / 180.0),
@@ -86,7 +86,7 @@ class RepetitionEvent:
 
 @dataclass
 class VideoInferenceResult:
-    """Saída completa consumida pelo `app.py` (P3) e pela análise de falhas no Notebook."""
+    """Resultado completo da inferência em vídeo."""
 
     predicted_class: str
     predicted_exercise: str
@@ -188,7 +188,6 @@ def count_repetitions(
     l_col = _ANGLE_FEATURE_OFFSET + _ANGLE_NAME_TO_POS[left_name]
     r_col = _ANGLE_FEATURE_OFFSET + _ANGLE_NAME_TO_POS[right_name]
     angle = 0.5 * (features[:, l_col] + features[:, r_col])
-    # Suavização leve (média móvel de 5 frames) para reduzir jitter do detector
     kernel = np.ones(5, dtype=np.float32) / 5.0
     angle = np.convolve(np.pad(angle, (2, 2), mode="edge"), kernel, mode="valid")
 
@@ -363,7 +362,6 @@ class VideoPoseInferencer:
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 640)
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 480)
 
-        # Passo 1: keypoints em RAM (frames descartados imediatamente)
         kps: list[np.ndarray] = []
         try:
             while True:
@@ -386,7 +384,6 @@ class VideoPoseInferencer:
         )
         features = normalize_and_engineer_features(raw_kp, min_conf=self.min_conf)
 
-        # Passo 2: probabilidades por frame
         frame_probs, num_windows = predict_frame_probabilities(
             self.model, features, seq_len=self.seq_len, stride=self.stride, device=self.device
         )
@@ -398,7 +395,6 @@ class VideoPoseInferencer:
         top_class = CLASS_NAMES[top_idx]
         exercise = exercise_of(top_class)
 
-        # Restringe a decisão por frame ao exercício dominante (correto vs. erro)
         ex_idx = [i for i, n in enumerate(CLASS_NAMES) if exercise_of(n) == exercise]
         restricted = np.zeros_like(frame_probs)
         restricted[:, ex_idx] = frame_probs[:, ex_idx]
@@ -413,7 +409,9 @@ class VideoPoseInferencer:
             predicted_class=top_class,
             predicted_exercise=exercise,
             confidence=float(video_probs[top_idx]),
-            class_probabilities={n: float(p) for n, p in zip(CLASS_NAMES, video_probs, strict=True)},
+            class_probabilities={
+                n: float(p) for n, p in zip(CLASS_NAMES, video_probs, strict=True)
+            },
             feedback=FEEDBACK_BY_CLASS.get(top_class, ""),
             clean_reps=clean,
             cheat_reps=cheat,
@@ -424,7 +422,6 @@ class VideoPoseInferencer:
             fps=fps,
         )
 
-        # Passo 3: renderização do esqueleto colorido (segunda passada; frames não persistidos)
         if render:
             dst = Path(output_path) if output_path else Path(
                 tempfile.NamedTemporaryFile(prefix="biopose_", suffix=".mp4", delete=False).name
@@ -498,7 +495,7 @@ def run_video_inference(
     render: bool = True,
     device: str | None = None,
 ) -> VideoInferenceResult:
-    """Atalho de alto nível para o `app.py` (P3): `vídeo -> (resultado, vídeo anotado)`."""
+    """Atalho de alto nível para inferência de vídeo completo."""
     inferencer = VideoPoseInferencer.from_checkpoint(
         checkpoint_path, pose_backend_name=pose_backend_name, device=device
     )
@@ -513,7 +510,7 @@ def run_video_inference(
 def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m src.video_inference",
-        description="Executa inferência biomecânica em vídeo novo com esqueleto colorido (P1).",
+        description="Executa inferência biomecânica em vídeo com desenho do esqueleto colorido.",
     )
     parser.add_argument("video", type=Path, help="Caminho do vídeo de entrada.")
     parser.add_argument(

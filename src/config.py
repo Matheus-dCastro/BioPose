@@ -13,7 +13,7 @@ def project_root() -> Path:
 
 
 class BioPoseSettings(BaseSettings):
-    """Configurações tipadas do BioPose (ambiente local + Worker/Treino Google Colab Pro)."""
+    """Configurações tipadas do BioPose."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -21,7 +21,6 @@ class BioPoseSettings(BaseSettings):
         extra="ignore",
     )
 
-    # --- Extração de Pose e Privacidade por Design (LGPD - P1) ---
     pose_backend: Literal["yolo", "mediapipe"] = Field(
         default="yolo",
         alias="BIOPOSE_POSE_BACKEND",
@@ -40,7 +39,6 @@ class BioPoseSettings(BaseSettings):
         alias="BIOPOSE_ANONYMIZE_SALT",
     )
 
-    # --- Hiperparâmetros e Artefatos do PoseTransformerEncoder (P1) ---
     seed: int = Field(default=42, alias="BIOPOSE_SEED")
     batch_size: int = Field(default=32, ge=1, alias="BIOPOSE_BATCH_SIZE")
     epochs: int = Field(default=45, ge=1, alias="BIOPOSE_EPOCHS")
@@ -60,7 +58,6 @@ class BioPoseSettings(BaseSettings):
         alias="BIOPOSE_RAW_VIDEOS_DIR",
     )
 
-    # --- Worker Stateless GPU (Google Colab Pro via Túnel HTTPS — Contrato Compartilhado) ---
     colab_worker_url: str = Field(default="", alias="COLAB_WORKER_URL")
     colab_api_key: str = Field(default="", alias="COLAB_API_KEY")
     colab_timeout_seconds: float = Field(default=90.0, alias="COLAB_TIMEOUT_SECONDS")
@@ -70,7 +67,6 @@ class BioPoseSettings(BaseSettings):
         alias="COLAB_TUNNEL_PROVIDER",
     )
 
-    # --- Portas Locais Isoladas ---
     api_port: int = Field(default=8001, alias="API_PORT")
     gradio_port: int = Field(default=7860, alias="GRADIO_PORT")
     streamlit_port: int = Field(default=8502, alias="STREAMLIT_PORT")

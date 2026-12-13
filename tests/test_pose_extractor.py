@@ -33,7 +33,6 @@ def _make_synthetic_keypoints(num_frames: int = 40, seed: int = 42) -> np.ndarra
     kp = np.zeros((num_frames, NUM_KEYPOINTS, 3), dtype=np.float32)
     kp[:, :, :2] = rng.uniform(120.0, 380.0, size=(num_frames, NUM_KEYPOINTS, 2))
     kp[:, :, 2] = 0.92
-    # Define tronco estável (quadris em y=300, ombros em y=180)
     kp[:, 11, :2] = [200.0, 300.0]
     kp[:, 12, :2] = [240.0, 300.0]
     kp[:, 5, :2] = [195.0, 180.0]
@@ -129,7 +128,6 @@ def test_group_stratified_split_zero_leakage_and_validation() -> None:
     assert report["has_leakage"] is False
     assert report["total_windows"] == len(y)
 
-    # Força data leakage proposital e verifica detecção
     leaked_payload = {
         **payload,
         "splits": {

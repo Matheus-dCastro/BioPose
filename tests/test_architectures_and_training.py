@@ -36,7 +36,6 @@ def _make_synthetic_dataset(groups_per_class: int = 5, windows_per_group: int = 
     for c in range(NUM_CLASSES):
         for g in range(groups_per_class):
             gid = f"subj_c{c}_g{g}"
-            # Sinal sintético separável por classe para validar convergência do treino
             base = (
                 torch.randn(windows_per_group, DEFAULT_SEQ_LEN, NUM_FEATURES, generator=rng) * 0.2
             )
@@ -90,7 +89,6 @@ def test_pose_transformer_contract_attention_and_checkpoint(tmp_path: Path) -> N
     assert len(attn_maps) == 2
     assert attn_maps[0].shape == (3, 4, DEFAULT_SEQ_LEN, DEFAULT_SEQ_LEN)
 
-    # Testa interpolação de pos_embedding quando T > max_seq_len
     x_long = torch.randn(2, 48, NUM_FEATURES)
     assert model(x_long).shape == (2, NUM_CLASSES)
 

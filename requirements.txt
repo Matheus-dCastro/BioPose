@@ -1,5 +1,3 @@
-# Dependencias enxutas do BioPose (compativel com Python 3.12/3.13, uv e Google Colab Pro)
-# Versoes compartilhadas com Sentinela-Cl-nica para reaproveitamento integral do cache ~/.cache/uv
 torch>=2.5.0
 numpy>=2.0.0
 scikit-learn>=1.5.0

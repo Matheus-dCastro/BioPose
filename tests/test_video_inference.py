@@ -55,12 +55,11 @@ def test_select_diagnostic_color_and_realtime_annotation() -> None:
 
 
 def test_count_repetitions_clean_and_cheat() -> None:
-    # 2 ciclos de agachamento: estendido (0.95) -> flexionado (0.45) -> estendido (0.95)
     t_len = 80
     features = np.zeros((t_len, NUM_FEATURES), dtype=np.float32)
     angle_curve = np.full(t_len, 0.95, dtype=np.float32)
-    angle_curve[15:30] = 0.45  # Rep 1 (limpa)
-    angle_curve[45:60] = 0.45  # Rep 2 (com roubo)
+    angle_curve[15:30] = 0.45
+    angle_curve[45:60] = 0.45
 
     features[:, _angle_col("angle_left_knee")] = angle_curve
     features[:, _angle_col("angle_right_knee")] = angle_curve
