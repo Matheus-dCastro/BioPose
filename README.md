@@ -33,11 +33,11 @@ Diferentemente de contadores puramente geométricos baseados em um único ângul
   2. Interpolação temporal de pontos ocluídos (`conf < 0.25`);
   3. Normalização espacial invariante à **translação** (centro do quadril na origem) e à **escala** (divisão pelo comprimento do tronco);
   4. Engenharia de **96 features por frame**: 34 coordenadas normalizadas + 17 confianças + 34 velocidades $(\Delta \hat{x}, \Delta \hat{y})$ + 8 ângulos articulares normalizados + 3 indicadores posturais globais (inclinação de tronco, desalinhamento de quadril na linha ombro–tornozelo e assimetria bilateral);
-  5. Janelamento (`T = 32` frames amostrados a ~7,5 FPS, `stride = 16`), gerando **4.834 janelas** e **136 grupos únicos** anonimizados via HMAC-SHA256.
-- **Divisão sem vazamento (*Zero Data Leakage*):** particionamento estratificado por **sujeito inteiro** (`group_stratified_split`):
-  - **Treino:** 3.551 janelas (`100` grupos — 73,5%)
-  - **Validação:** 640 janelas (`18` grupos — 13,2%, 3 sujeitos/classe)
-  - **Teste:** 643 janelas (`18` grupos — 13,3%, 3 sujeitos/classe)
+  5. Janelamento (`T = 32` frames amostrados a ~7,5 FPS, `stride = 16`), gerando **4.834 janelas** de **23 sujeitos únicos** anonimizados via HMAC-SHA256.
+- **Divisão sem vazamento (*Zero Data Leakage* por sujeito inteiro):** particionamento por **sujeito real** (`group_stratified_split` sobre os 23 sujeitos, garantindo que a mesma pessoa jamais apareça com rótulo `correto` no treino e `erro` no teste):
+  - **Treino:** 3.777 janelas (`17` sujeitos — 78,1%)
+  - **Validação:** 475 janelas (`3` sujeitos inéditos — 9,8%)
+  - **Teste:** 582 janelas (`3` sujeitos inéditos — 12,0%)
 
 ---
 
@@ -47,22 +47,23 @@ Todos os modelos compartilham o contrato `[batch_size, T, 96] -> logits [batch_s
 
 | Modelo | Família | Parâmetros | Melhor Época | Val Acc | Val Macro-F1 | **Test Acc (6 classes)** | **Test Macro-F1 (6 classes)** | **Test Acc (Exercício — 3 classes)** |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1. `TemporalStatsMLP`** *(Baseline)* | Estatísticas globais (`mean/std/min/max`) + MLP | 132.998 | 5 | 49,69% | 48,18% | **56,14%** | **54,08%** | 95,65% |
-| **2. `BiGRUClassifier`** | GRU Bidirecional (2 camadas) + Mean/Max Pool | 537.670 | 6 | **55,31%** | 51,20% | 39,97% | 39,87% | **99,38%** |
-| **3. `PoseTransformerEncoder`** | Transformer Encoder Pre-LN (3 camadas, 4 heads) | 435.398 | 10 | 51,41% | **52,39%** | 47,43% | 46,77% | 98,60% |
+| **1. `TemporalStatsMLP`** *(Baseline)* | Estatísticas globais (`mean/std/min/max`) + MLP | 132.998 | 21 | **66,95%** | **66,31%** | 59,28% | 60,05% | **99,31%** |
+| **2. `BiGRUClassifier`** *(Campeão)* | GRU Bidirecional (2 camadas) + Mean/Max Pool | 537.670 | 15 | 66,11% | 65,45% | **64,78%** | **63,77%** | **99,31%** |
+| **3. `PoseTransformerEncoder`** | Transformer Encoder Pre-LN (3 camadas, 4 heads) | 435.398 | 6 | 63,16% | 63,13% | 53,09% | 51,92% | 98,97% |
 
 ### F1-Score por Classe no Conjunto de Teste
 
 | Modelo | `squat_correto` | `squat_erro` | `curl_correto` | `curl_erro` | `pushup_correto` | `pushup_erro` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`TemporalStatsMLP`** | **0,4758** | **0,4549** | **0,6979** | 0,6504 | **0,6542** | 0,3119 |
-| **`BiGRUClassifier`** | 0,2010 | 0,3707 | 0,5099 | 0,2727 | 0,4526 | **0,5856** |
-| **`PoseTransformerEncoder`** | 0,1414 | 0,3782 | 0,4649 | **0,6774** | 0,5641 | 0,5802 |
+| **`BiGRUClassifier`** *(Campeão)* | **0,5755** | 0,6387 | **0,7099** | **0,6415** | **0,7320** | 0,5287 |
+| **`TemporalStatsMLP`** *(Baseline)* | 0,5628 | **0,6693** | 0,5725 | 0,4585 | 0,7111 | 0,6286 |
+| **`PoseTransformerEncoder`** | 0,5690 | 0,5167 | 0,6055 | 0,1745 | 0,6154 | **0,6341** |
 
 ### Principais Achados Experimentais
-- **Identificação do exercício quase perfeita:** os três modelos distinguem *agachamento*, *rosca direta* e *flexão* entre **95,65% e 99,38%** no conjunto de teste — quase a totalidade dos erros ocorre na fronteira fina entre execução `correta` vs. `erro` dentro do mesmo exercício.
-- **Generalização sob split rigoroso por sujeito:** com 22–23 sujeitos por classe e mistura de 3 ângulos de câmera (onde a visão frontal reduz a visibilidade da profundidade de tronco/joelho em 2D), os modelos sequenciais mais parametrizados (`BiGRU` e `PoseTransformerEncoder`) lideram na validação (`51,20%` e `52,39%` Macro-F1) e em `pushup_erro` (`0,58+` F1), mas apresentam maior sobreajuste às proporções corporais dos sujeitos de treino. O **Baseline `TemporalStatsMLP`** (133k parâmetros) obteve a melhor generalização global no conjunto de teste (**56,14% Acc / 54,08% Macro-F1**).
-- **Ablação de Data Augmentation (`src/augmentation.py`):** no `PoseTransformerEncoder` (25 épocas, mesmo split/semente), o treino sem augmentation obteve **44,17% Acc / 43,15% Macro-F1** vs. **42,92% / 42,59%** com `flip + time warping + jitter`, mostrando que ruído excessivo nas coordenadas 2D pode suavizar desvios posturais sutis entre `correto` e `erro`.
+- **Identificação do exercício praticamente perfeita:** os três modelos distinguem *agachamento*, *rosca direta* e *flexão* entre **98,97% e 99,31%** no conjunto de teste (apenas 4 erros em 582 janelas no `BiGRUClassifier` e no `TemporalStatsMLP`).
+- **Vitória da modelagem sequencial (`BiGRUClassifier`):** ao corrigir o split para **sujeito inteiro** (eliminando o *subject confounding*, onde um mesmo sujeito aparecia com rótulo oposto entre treino e teste), a **Rede Recorrente `BiGRUClassifier`** saltou para **64,78% Acc / 63,77% Macro-F1** no teste — superando o Baseline `TemporalStatsMLP` (`59,28%` / `60,05%`) em **+5,50 p.p. de acurácia** e **+3,72 p.p. de Macro-F1**, além de liderar em `squat_correto`, `curl_correto`, `curl_erro` e `pushup_correto` (`100%` de recall).
+- **Por que `BiGRU` superou o `PoseTransformerEncoder` neste regime de dados?** Com 17 sujeitos no treino, o viés indutivo recorrente da GRU bidirecional generaliza melhor sobre sequências curtas (`T = 32`) do que o *Self-Attention* puro do Transformer (`53,09%` Acc / `51,92%` Macro-F1), que exige maior diversidade de sujeitos para evitar sobreajuste.
+- **Ablação de Data Augmentation (`src/augmentation.py`):** ruído gaussiano e *time warping* agressivos reduziram levemente o desempenho em 2D por suavizarem desvios posturais sutis entre `correto` e `erro`; por isso o treino principal manteve os sinais originais.
 
 ---
 
@@ -73,6 +74,7 @@ BioPose/
 ├── README.md                                  # Documentação principal e resumo experimental
 ├── BioPose_Notebook.ipynb                     # Relatório técnico executável completo (EDA, modelos, métricas e falhas)
 ├── app.py                                     # Interface interativa em Gradio (upload/webcam, modo privacidade)
+├── slides.pdf                                 # Apresentação em PDF (10 slides 16:9) para a defesa em sala
 ├── pyproject.toml / requirements.txt          # Dependências do projeto (Python 3.12–3.13)
 ├── data/
 │   ├── processed/biopose_dataset.pt           # Dataset processado [4834, 32, 96] (sem imagens/vídeos)

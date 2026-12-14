@@ -632,8 +632,11 @@ def group_stratified_split(
 
     class_to_groups: dict[int, list[str]] = {}
     for gid, idxs in group_to_indices.items():
-        majority_cls = int(np.bincount(labels[idxs]).argmax())
-        class_to_groups.setdefault(majority_cls, []).append(gid)
+        unique_cls = np.unique(labels[idxs])
+        # Sujeitos presentes em múltiplas classes (ex.: correto e erro) vão para um bucket comum
+        # para manter a proporção exata train/val/test sem fragmentar por classe majoritária
+        bucket = -1 if unique_cls.size > 1 else int(unique_cls[0])
+        class_to_groups.setdefault(bucket, []).append(gid)
 
     train_groups: set[str] = set()
     val_groups: set[str] = set()
@@ -724,7 +727,9 @@ def build_dataset_from_directory(
         if windows.shape[0] == 0:
             continue
 
-        subject_key = f"{CLASS_NAMES[class_idx]}::{infer_subject_key_from_path(video_path)}"
+        # Agrupa por sujeito inteiro (em todas as classes) para impedir que a mesma pessoa
+        # apareça com rótulo "correto" no treino e "erro" no teste (subject confounding)
+        subject_key = infer_subject_key_from_path(video_path)
         anon_id = anonymize_subject_id(subject_key, salt=anonymize_salt)
         all_windows.append(windows)
         all_labels.extend([class_idx] * windows.shape[0])
