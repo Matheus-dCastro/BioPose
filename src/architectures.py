@@ -260,7 +260,122 @@ class PoseTransformerEncoder(BasePoseClassifier):
         }
 
 
+class TemporalStatsMLP(BasePoseClassifier):
+    """Modelo 1 (Baseline Simples): estatísticas temporais globais (mean/std/min/max) + MLP."""
+
+    model_family: str = "temporal_stats_mlp"
+
+    def __init__(
+        self,
+        num_features: int = NUM_FEATURES,
+        num_classes: int = NUM_CLASSES,
+        seq_len: int = DEFAULT_SEQ_LEN,
+        hidden_dim: int = 256,
+        dropout: float = 0.25,
+    ) -> None:
+        super().__init__(num_features=num_features, num_classes=num_classes, seq_len=seq_len)
+        self.hidden_dim = hidden_dim
+        self.dropout_rate = dropout
+
+        in_dim = num_features * 4
+        mid_dim = max(32, hidden_dim // 2)
+        self.net = nn.Sequential(
+            nn.LayerNorm(in_dim),
+            nn.Linear(in_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, mid_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(mid_dim, num_classes),
+        )
+        self._reset_parameters()
+
+    def _reset_parameters(self) -> None:
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.kaiming_uniform_(module.weight, nonlinearity="relu")
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Agrega `[B, T, F] -> [B, 4*F]` (média, desvio, mín, máx) e retorna logits `[B, C]`."""
+        self.validate_input_shape(x)
+        mean_feat = x.mean(dim=1)
+        std_feat = x.std(dim=1, unbiased=False)
+        min_feat = x.amin(dim=1)
+        max_feat = x.amax(dim=1)
+        stats = torch.cat([mean_feat, std_feat, min_feat, max_feat], dim=-1)
+        return self.net(stats)
+
+    def export_init_kwargs(self) -> dict[str, Any]:
+        return {
+            **super().export_init_kwargs(),
+            "hidden_dim": self.hidden_dim,
+            "dropout": self.dropout_rate,
+        }
+
+
+class BiGRUClassifier(BasePoseClassifier):
+    """Modelo 2 (Rede Recorrente): GRU bidirecional com pooling temporal (mean + max)."""
+
+    model_family: str = "bigru"
+
+    def __init__(
+        self,
+        num_features: int = NUM_FEATURES,
+        num_classes: int = NUM_CLASSES,
+        seq_len: int = DEFAULT_SEQ_LEN,
+        hidden_size: int = 128,
+        num_layers: int = 2,
+        dropout: float = 0.25,
+    ) -> None:
+        super().__init__(num_features=num_features, num_classes=num_classes, seq_len=seq_len)
+        self.hidden_size = hidden_size
+        self.num_layers = num_layers
+        self.dropout_rate = dropout
+
+        self.input_norm = nn.LayerNorm(num_features)
+        self.gru = nn.GRU(
+            input_size=num_features,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            batch_first=True,
+            bidirectional=True,
+            dropout=dropout if num_layers > 1 else 0.0,
+        )
+        pooled_dim = hidden_size * 4  # concat(mean_pool [2H], max_pool [2H])
+        self.classifier_head = nn.Sequential(
+            nn.LayerNorm(pooled_dim),
+            nn.Dropout(dropout),
+            nn.Linear(pooled_dim, hidden_size),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_size, num_classes),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Processa `[B, T, F]` via BiGRU bidirecional e retorna logits `[B, C]`."""
+        self.validate_input_shape(x)
+        normed = self.input_norm(x)
+        seq_out, _ = self.gru(normed)  # [B, T, 2*H]
+        mean_pool = seq_out.mean(dim=1)
+        max_pool = seq_out.amax(dim=1)
+        pooled = torch.cat([mean_pool, max_pool], dim=-1)
+        return self.classifier_head(pooled)
+
+    def export_init_kwargs(self) -> dict[str, Any]:
+        return {
+            **super().export_init_kwargs(),
+            "hidden_size": self.hidden_size,
+            "num_layers": self.num_layers,
+            "dropout": self.dropout_rate,
+        }
+
+
 MODEL_REGISTRY: dict[str, type[BasePoseClassifier]] = {
+    "temporal_stats_mlp": TemporalStatsMLP,
+    "bigru": BiGRUClassifier,
     "pose_transformer": PoseTransformerEncoder,
 }
 
